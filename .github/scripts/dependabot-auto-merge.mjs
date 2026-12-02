@@ -15,7 +15,7 @@ export const REQUIRED_CHECKS = [
 
 /** Missing, queued, skipped required, or failed checks never permit a merge. */
 export function getCheckState(checkRuns, statuses, runId) {
-  const checks = checkRuns.filter((check) => !check.details_url?.includes(`/actions/runs/${runId}/`));
+  const checks = checkRuns.filter((check) => !isCurrentAutoMergeCheck(check, runId));
   const latestStatuses = [...new Map(statuses.toReversed().map((status) => [status.context, status])).values()];
   if (checks.some((check) => check.status === 'completed' && !ACCEPTED_CONCLUSIONS.has(check.conclusion)) ||
       latestStatuses.some((status) => status.state === 'failure' || status.state === 'error')) {
@@ -27,6 +27,19 @@ export function getCheckState(checkRuns, statuses, runId) {
   return requiredPassed && checks.every((check) => check.status === 'completed') &&
     latestStatuses.every((status) => status.state === 'success')
     ? 'ready' : 'pending';
+}
+
+function isCurrentAutoMergeCheck(check, runId) {
+  return check.name === 'Auto-merge minor and patch updates' &&
+    check.app?.slug === 'github-actions' &&
+    check.details_url?.includes(`/actions/runs/${runId}/`);
+}
+
+function isReadyToMerge(pr, checks, runId) {
+  // GitHub includes this running check when computing the aggregate merge state.
+  return pr.mergeable === true && (pr.mergeable_state === 'clean' ||
+    (pr.mergeable_state === 'unstable' && checks.some((check) =>
+      check.status === 'in_progress' && isCurrentAutoMergeCheck(check, runId))));
 }
 
 export function isUnchangedDependabotPR(pr, original, repository, defaultBranch) {
@@ -68,11 +81,12 @@ export default async function autoMerge({ github, context, core, updateType, wai
     ]);
     const state = getCheckState(checks, statuses, context.runId);
     if (state === 'failed') throw new Error('A check failed or was cancelled; leaving the update unmerged.');
-    if (state === 'ready' && pr.mergeable === true && pr.mergeable_state === 'clean') {
+    if (state === 'ready' && isReadyToMerge(pr, checks, context.runId)) {
       const reviews = await github.paginate(github.rest.pulls.listReviews, { ...pull, per_page: 100 });
       if (hasBlockingReview(reviews)) throw new Error('A reviewer requested changes; manual review required.');
       const { data: latest } = await github.rest.pulls.get(pull);
-      if (!isUnchangedDependabotPR(latest, original, repository, defaultBranch)) return;
+      if (!isUnchangedDependabotPR(latest, original, repository, defaultBranch) ||
+          !isReadyToMerge(latest, checks, context.runId)) return;
       const { data: result } = await github.rest.pulls.merge({
         ...pull, sha: original.head.sha, merge_method: 'squash',
       });
