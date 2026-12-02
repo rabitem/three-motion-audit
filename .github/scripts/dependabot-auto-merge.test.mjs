@@ -14,6 +14,12 @@ const pr = {
 };
 const checks = REQUIRED_CHECKS.map(({ name, app }) => ({ name, app: { slug: app }, status: 'completed', conclusion: 'success' }));
 const statuses = [];
+const autoMergeCheck = {
+  name: 'Auto-merge minor and patch updates',
+  app: { slug: 'github-actions' },
+  status: 'in_progress',
+  details_url: `https://github.com/${repository}/actions/runs/${runId}/job/456`,
+};
 
 describe('Dependabot check gate', () => {
   it('requires every CI job to have succeeded', () => {
@@ -37,8 +43,9 @@ describe('Dependabot check gate', () => {
   it('waits for other checks and ignores only its own running job', () => {
     const other = { name: 'Other check', status: 'in_progress' };
     expect(getCheckState([...checks, other], statuses, runId)).toBe('pending');
-    const own = { ...other, details_url: `https://github.com/${repository}/actions/runs/${runId}/job/456` };
-    expect(getCheckState([...checks, own], statuses, runId)).toBe('ready');
+    expect(getCheckState([...checks, autoMergeCheck], statuses, runId)).toBe('ready');
+    const external = { ...autoMergeCheck, app: { slug: 'other-app' } };
+    expect(getCheckState([...checks, external], statuses, runId)).toBe('pending');
   });
 
   it('uses the newest commit status rather than an earlier failure or earlier success', () => {
@@ -127,6 +134,30 @@ describe('Dependabot merge operation', () => {
   it('waits while the PR is not cleanly mergeable', async () => {
     const test = scenario({ states: [{ ...pr, mergeable_state: 'blocked' }] });
     await expect(autoMerge(test)).rejects.toThrow('deadline');
+    expect(test.github.rest.pulls.merge).not.toHaveBeenCalled();
+  });
+
+  it('merges when the only unfinished check is its own running job', async () => {
+    const unstable = { ...pr, mergeable_state: 'unstable' };
+    const test = scenario({ states: [unstable], checkRuns: [...checks, autoMergeCheck] });
+    await autoMerge(test);
+    expect(test.github.rest.pulls.merge).toHaveBeenCalledOnce();
+  });
+
+  it('leaves an unexplained unstable state or a blocked state unmerged', async () => {
+    for (const [state, checkRuns] of [
+      ['unstable', checks],
+      ['blocked', [...checks, autoMergeCheck]],
+    ]) {
+      const test = scenario({ states: [{ ...pr, mergeable_state: state }], checkRuns });
+      await expect(autoMerge(test)).rejects.toThrow('deadline');
+      expect(test.github.rest.pulls.merge).not.toHaveBeenCalled();
+    }
+  });
+
+  it('rechecks the merge state after fetching the reviews', async () => {
+    const test = scenario({ states: [pr, { ...pr, mergeable_state: 'blocked' }] });
+    await autoMerge(test);
     expect(test.github.rest.pulls.merge).not.toHaveBeenCalled();
   });
 
